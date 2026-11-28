@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>face-lock</title>
+<meta name="description" content="Your Linux laptop locks itself when someone else sits down at it. It recognises you, so it never locks while you are there. Runs offline.">
+<meta property="og:title" content="face-lock">
+<meta property="og:description" content="Your Linux laptop locks itself when someone else sits down at it.">
+<meta property="og:type" content="website">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #071417;
+    --bg-2: #0c1e22;
+    --card: #10262b;
+    --line: #1f3d44;
+    --text: #e6f4f1;
+    --muted: #9dbcb6;
+    --accent: #5ee0c8;
+    --alert: #ff6b5b;
+    --code-bg: #041012;
+    --shadow: 0 20px 60px rgba(0, 0, 0, .45);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f3f8f7;
+      --bg-2: #e7f1ef;
+      --card: #ffffff;
+      --line: #d3e4e0;
+      --text: #0e2a2f;
+      --muted: #4f6e69;
+      --accent: #0f8f7a;
+      --alert: #d9402f;
+      --code-bg: #0b1e22;
+      --shadow: 0 20px 50px rgba(10, 60, 60, .12);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+
+  nav { position: sticky; top: 0; z-index: 10; backdrop-filter: blur(12px); background: color-mix(in srgb, var(--bg) 80%, transparent); border-bottom: 1px solid var(--line); }
+  nav .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); }
+  .brand img { width: 28px; height: 28px; }
+  nav .links { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+  nav .links a { color: var(--muted); }
+  nav .links a:hover { color: var(--text); text-decoration: none; }
+
+  .hero { position: relative; overflow: hidden; padding: 84px 0 72px; }
+  .glow { position: absolute; width: 640px; height: 640px; right: -160px; top: -200px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) 22%, transparent), transparent 65%); pointer-events: none; }
+  .hero-grid { position: relative; display: grid; grid-template-columns: 1.05fr .95fr; gap: 56px; align-items: center; }
+  .eyebrow { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); padding: 6px 12px; border-radius: 999px; }
+  h1 { font-size: clamp(38px, 5.4vw, 60px); line-height: 1.05; letter-spacing: -.03em; margin: 18px 0 18px; font-weight: 800; }
+  h1 em { font-style: normal; color: var(--accent); }
+  .lead { font-size: 19px; color: var(--muted); max-width: 33em; margin: 0 0 30px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 12px; font-weight: 600; font-size: 15px; border: 1px solid var(--line); color: var(--text); background: var(--card); }
+  .btn:hover { text-decoration: none; border-color: var(--accent); }
+  .btn.primary { background: var(--accent); color: #062024; border-color: transparent; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn svg { width: 18px; height: 18px; }
+
+  /* Hero illustration */
+  .scene { position: relative; margin: 0; }
+  .photo { position: relative; border-radius: 18px; overflow: hidden; border: 1px solid var(--line); box-shadow: var(--shadow); background: linear-gradient(160deg, #2c3e4f, #1a2733 60%, #121c25); aspect-ratio: 4 / 3; }
+  .photo svg.person { position: absolute; left: 50%; bottom: 0; width: 62%; transform: translateX(-50%); }
+  .photo .box { position: absolute; left: 38%; top: 38%; width: 24%; height: 34%; border: 3px solid #e63b2e; border-radius: 4px; }
+  .photo .stamp { position: absolute; left: 12px; top: 12px; padding: 4px 10px; background: rgba(20, 20, 20, .85); color: #f0f0f0; font: 500 12px "JetBrains Mono", monospace; border-radius: 6px; }
+  .photo .rec { position: absolute; right: 12px; top: 12px; display: flex; align-items: center; gap: 6px; font: 600 12px Inter, sans-serif; color: #fff; background: rgba(0,0,0,.45); padding: 4px 10px; border-radius: 999px; }
+  .photo .rec i { width: 8px; height: 8px; border-radius: 50%; background: #e63b2e; display: block; }
+  .toast { position: absolute; right: -12px; bottom: -30px; width: min(320px, 86%); background: #2d2d33; color: #ececf1; border-radius: 14px; padding: 14px 16px; box-shadow: 0 16px 40px rgba(0,0,0,.5); display: grid; grid-template-columns: 40px 1fr; gap: 12px; font-size: 13.5px; line-height: 1.45; }
+  .toast img { width: 40px; height: 40px; border-radius: 9px; }
+  .toast b { display: block; font-size: 14px; margin-bottom: 2px; }
+  .toast span { color: #b9b9c6; }
+  .stage { position: relative; }
+  .caption { font-size: 12px; color: var(--muted); text-align: center; margin-top: 52px; }
+
+  section { padding: 76px 0; }
+  section.alt { background: var(--bg-2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  h2 { font-size: clamp(28px, 3.4vw, 38px); letter-spacing: -.02em; margin: 0 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 40px; max-width: 42em; font-size: 17px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px; }
+  .card h3 { margin: 12px 0 6px; font-size: 17px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  .icon { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
+  .icon.alert { background: color-mix(in srgb, var(--alert) 15%, transparent); color: var(--alert); }
+  .icon svg { width: 22px; height: 22px; }
+
+  /* Decision cards */
+  .verdicts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .verdict { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px; }
+  .verdict .tag { display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; padding: 3px 9px; border-radius: 999px; margin-bottom: 10px; }
+  .tag.ok { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .tag.lock { color: var(--alert); background: color-mix(in srgb, var(--alert) 14%, transparent); }
+  .verdict h3 { margin: 0 0 6px; font-size: 16px; }
+  .verdict p { margin: 0; color: var(--muted); font-size: 14.5px; }
+  .verdict.hot { border-color: color-mix(in srgb, var(--alert) 55%, var(--line)); }
+
+  .term { background: var(--code-bg); color: #e1efec; border-radius: 16px; border: 1px solid #17343a; box-shadow: var(--shadow); overflow: hidden; }
+  .term .top { display: flex; gap: 7px; padding: 12px 14px; background: #0a1d21; }
+  .term .top i { width: 11px; height: 11px; border-radius: 50%; background: #29484f; display: block; }
+  .term pre { margin: 0; padding: 18px 20px 22px; font-size: 14px; line-height: 1.75; overflow-x: auto; }
+  .term .p { color: #5ee0c8; }
+  .term .c { color: #6f8f8a; }
+  .term .o { color: #cfe9e4; }
+  .term .g { color: #7ee2a8; }
+  .term .r { color: #ff8a7d; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 15px; background: var(--card); }
+  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); background: var(--bg-2); }
+  tr:last-child td { border-bottom: 0; }
+  td code, p code, li code { font-size: 13px; background: color-mix(in srgb, var(--accent) 13%, transparent); padding: 2px 6px; border-radius: 6px; }
+  .table-wrap { overflow-x: auto; border-radius: 14px; border: 1px solid var(--line); }
+
+  pre.block { background: var(--code-bg); color: #e1efec; padding: 18px 20px; border-radius: 14px; font-size: 14px; line-height: 1.7; overflow-x: auto; border: 1px solid #17343a; margin: 0 0 14px; }
+
+  details { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 20px; margin-bottom: 12px; }
+  summary { cursor: pointer; font-weight: 600; }
+  details p { color: var(--muted); margin: 10px 0 0; }
+
+  footer { padding: 40px 0 56px; color: var(--muted); font-size: 14px; border-top: 1px solid var(--line); }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; }
+
+  @media (max-width: 960px) { .verdicts { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 860px) {
+    .hero { padding: 56px 0 48px; }
+    .hero-grid, .two { grid-template-columns: 1fr; gap: 36px; }
+    .grid { grid-template-columns: 1fr 1fr; }
+    nav .links a.hide-sm { display: none; }
+    .toast { right: 8px; }
+  }
+  @media (max-width: 560px) {
+    .grid, .verdicts { grid-template-columns: 1fr; }
+    nav .links { gap: 14px; }
+    section { padding: 56px 0; }
+    .term pre, pre.block { font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="logo.svg" alt="">face-lock</a>
+    <div class="links">
+      <a href="#decide" class="hide-sm">How it decides</a>
+      <a href="#privacy" class="hide-sm">Privacy</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/himanshu-kr-jha/face-lock">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="glow"></div>
+  <div class="wrap hero-grid">
+    <div>
+      <span class="eyebrow">For Linux laptops · runs offline</span>
+      <h1>Walked away?<br>It <em>locks itself.</em></h1>
+      <p class="lead">face-lock watches your webcam and locks the screen when someone else sits down at your laptop while you are gone. It knows your face, so it never locks while you are there, even with a colleague beside you.</p>
+      <div class="cta">
+        <a class="btn primary" href="#install">Install</a>
+        <a class="btn" href="https://github.com/himanshu-kr-jha/face-lock">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          View on GitHub
+        </a>
+      </div>
+    </div>
+
+    <figure class="scene" aria-label="Illustration of an intruder photo and the notification shown after unlocking">
+      <div class="stage">
+      <div class="photo">
+        <div class="rec"><i></i>camera check</div>
+        <svg class="person" viewBox="0 0 200 170" aria-hidden="true">
+          <circle cx="100" cy="62" r="34" fill="#8193a3"/>
+          <path d="M28 170c4-42 34-64 72-64s68 22 72 64z" fill="#6f8292"/>
+        </svg>
+        <div class="box"></div>
+        <div class="stamp">Mon 01 Dec 2026  14:07:22</div>
+      </div>
+      <div class="toast">
+        <img src="logo.svg" alt="">
+        <div><b>Someone was at your laptop</b><span>Your laptop locked at 14:07 because someone else was at it.</span></div>
+      </div>
+      </div>
+      <figcaption class="caption">Illustration of an intruder photo and the unlock notification</figcaption>
+    </figure>
+  </div>
+</header>
+
+<section id="decide" class="alt">
+  <div class="wrap">
+    <h2>How it decides</h2>
+    <p class="sub">Every 3 seconds it opens the camera for about a second, looks at 4 frames, compares each nearby face with yours, and lets go of the camera again.</p>
+    <div class="verdicts">
+      <div class="verdict"><span class="tag ok">No lock</span><h3>You are there</h3><p>Alone or with others. If your face is in any frame, nothing else matters.</p></div>
+      <div class="verdict"><span class="tag ok">No lock</span><h3>Nobody is there</h3><p>The camera sees an empty chair. GNOME's own idle lock still applies.</p></div>
+      <div class="verdict"><span class="tag ok">No lock</span><h3>People in the background</h3><p>Faces too small to be at the laptop are ignored, so people walking past do not count.</p></div>
+      <div class="verdict hot"><span class="tag lock">Lock</span><h3>Only someone else</h3><p>Twice in a row, and you not seen for 15 seconds. The screen locks within about 20 seconds.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Built to stay out of your way</h2>
+    <p class="sub">A guard that locks you out by mistake, or breaks your video calls, would not last a day. These are the rules that keep it quiet.</p>
+    <div class="grid">
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4.5 4.2-7 8-7s7 2.5 8 7"/></svg></div>
+        <h3>Knows it is you</h3>
+        <p>Learns your face in 25 seconds. Add more views in other light with <code>enroll --add</code>.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3"/></svg></div>
+        <h3>Leaves calls alone</h3>
+        <p>When Meet or Zoom has the camera, it stops checking until the call ends.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+        <h3>Grace period</h3>
+        <p>Turn away to talk to someone and it waits 15 seconds before anyone else can trigger a lock.</p>
+      </div>
+      <div class="card">
+        <div class="icon alert"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="6" width="18" height="14" rx="2"/><circle cx="12" cy="13" r="4"/><path d="M8 6l1.5-2h5L16 6"/></svg></div>
+        <h3>Intruder photos</h3>
+        <p>Optionally keeps the clearest photo of whoever triggered a lock, with the time on it.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></div>
+        <h3>Schedule</h3>
+        <p>Watch only when it matters, like <code>mon-fri 09:00-18:00</code>. Outside it, the camera stays off.</p>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></div>
+        <h3>Light on resources</h3>
+        <p>About 20 ms of CPU per frame with OpenCV's YuNet and SFace models. No GPU needed.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap two">
+    <div>
+      <h2>Set up in a minute</h2>
+      <p class="sub" style="margin-bottom:20px">Enroll once, check it knows you, and leave it running as a systemd user service. It starts with every login.</p>
+      <p class="sub" style="margin-bottom:0">Try it safely first with <code>face-lock run --dry-run</code>, which logs "would lock" and never locks.</p>
+    </div>
+    <div class="term" role="img" aria-label="Terminal session enrolling a face and testing recognition">
+      <div class="top"><i></i><i></i><i></i></div>
+<pre><span class="p">$</span> face-lock enroll
+<span class="o">Enrolling your face. Sit alone in front of the laptop.</span>
+<span class="c">  Look straight at the screen.</span>
+<span class="c">  Now turn your head slightly left and right.</span>
+<span class="g">Saved 40 views. Self-match 0.89, threshold 0.38.</span>
+
+<span class="p">$</span> face-lock test 3
+<span class="o">20:41:52  </span><span class="g">owner</span><span class="o">     faces 1  match 0.94</span>
+<span class="o">20:41:53  </span><span class="g">owner</span><span class="o">     faces 1  match 0.95</span>
+
+<span class="p">$</span> face-lock schedule mon-fri 09:00-18:00
+<span class="o">Right now: camera off, starts Mon 09:00.</span></pre>
+    </div>
+  </div>
+</section>
+
+<section id="privacy">
+  <div class="wrap">
+    <h2>Private by design</h2>
+    <p class="sub">Everything runs on the laptop. Nothing is sent anywhere; the only network use is downloading the two models during install. Every file below is readable only by you.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>What</th><th>Where</th><th>What it holds</th></tr></thead>
+        <tbody>
+          <tr><td>Your face</td><td><code>~/.local/share/face-lock/owner.npz</code></td><td>40 lists of 128 numbers. No picture can be rebuilt from them.</td></tr>
+          <tr><td>Camera frames</td><td>Memory only</td><td>Analysed and dropped within a second.</td></tr>
+          <tr><td>Intruder photos</td><td><code>~/.local/state/face-lock/intruders</code></td><td>Only when turned on, only when it locks, deleted after 30 days.</td></tr>
+          <tr><td>Log</td><td><code>~/.local/state/face-lock/face-lock.log</code></td><td>Times, match scores and lock reasons. No images.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="install" class="alt">
+  <div class="wrap">
+    <h2>Install</h2>
+    <p class="sub">Needs Python 3, a webcam and GNOME. No sudo: it installs under your home folder with its own Python environment, and checks both models by SHA-256.</p>
+<pre class="block">git clone https://github.com/himanshu-kr-jha/face-lock.git
+cd face-lock
+./install.sh
+face-lock enroll                          <span style="color:#6f8f8a"># sit alone in front of the laptop</span>
+face-lock test                            <span style="color:#6f8f8a"># check that it says "owner" for you</span>
+systemctl --user enable --now face-lock   <span style="color:#6f8f8a"># start watching, and at every login</span></pre>
+    <p class="sub" style="margin:0">Every command and setting is in the <a href="https://github.com/himanshu-kr-jha/face-lock#readme">README</a>.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Questions</h2>
+    <p class="sub">The honest answers.</p>
+    <details><summary>Can it lock me out by mistake?</summary><p>It is built not to: one frame that sees you is enough to keep it unlocked, and someone else must be seen twice in a row with you gone for 15 seconds. In poor light, run <code>face-lock enroll --add</code> there, or raise <code>owner_grace_seconds</code>.</p></details>
+    <details><summary>Will the camera light stay on?</summary><p>It flickers on for about a second every few seconds. Most laptops wire the light to the camera's power, so no software can hide it. Use <code>face-lock interval</code> for fewer flashes, or a schedule.</p></details>
+    <details><summary>Does it break video calls?</summary><p>It lets go of the camera between checks and stops checking while another app has it. A call that starts in that one-second window can miss the camera; try again, or <code>face-lock pause</code> first.</p></details>
+    <details><summary>Is this real security?</summary><p>It is a convenience, not a security boundary. A photo of you or a covered camera defeats it. Keep a short idle lock and press Super+L when you leave.</p></details>
+    <details><summary>Is it legal to photograph people at my desk?</summary><p>Intruder photos are off by default. Photographing people at work may be regulated where you are, so check your workplace's rules before turning them on.</p></details>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>face-lock. Face models from the <a href="https://github.com/opencv/opencv_zoo">OpenCV model zoo</a>.</span>
+    <span><a href="https://github.com/himanshu-kr-jha/face-lock">Source on GitHub</a> · <a href="https://himanshu-kr-jha.github.io/insomnia-linux/">Also: Insomnia for Linux</a></span>
+  </div>
+</footer>
+
+</body>
+</html>
