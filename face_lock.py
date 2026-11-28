@@ -54,7 +54,10 @@ log = logging.getLogger("face-lock")
 
 def setup_logging(to_stderr: bool) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    handler = logging.handlers.RotatingFileHandler(STATE_DIR / "face-lock.log", maxBytes=512_000, backupCount=2)
+    log_path = STATE_DIR / "face-lock.log"
+    log_path.touch(mode=0o600, exist_ok=True)
+    os.chmod(log_path, 0o600)  # the log shows when you were away, so keep it private
+    handler = logging.handlers.RotatingFileHandler(log_path, maxBytes=512_000, backupCount=2)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
     if to_stderr:
