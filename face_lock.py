@@ -1,0 +1,502 @@
+"""face-lock: lock the screen when the webcam sees someone else at the laptop and not you.
+
+Commands:
+    face-lock enroll [--add]   learn your face (sit alone in front of the laptop)
+    face-lock test [SECONDS]   show live what it sees, to check recognition
+    face-lock run [--dry-run]  the watcher (normally run by the systemd user service);
+                               --dry-run logs what it would do and never locks
+    face-lock status           what the watcher last saw
+    face-lock pause [DURATION] stop watching for a while (default 1h), e.g. 30m, 2h
+    face-lock resume           start watching again
+
+No camera images are kept. Only a numeric fingerprint of your face is stored, in
+~/.local/share/face-lock/owner.npz, unless you turn on save_intruder_photo.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import logging.handlers
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")  # hide OpenCV's harmless backend warnings
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from facelock_core import EMPTY, OWNER, STRANGER, Config, Guard, classify_check, classify_frame  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+MODELS = HERE / "models"
+DETECTOR_MODEL = MODELS / "face_detection_yunet_2023mar.onnx"
+RECOGNIZER_MODEL = MODELS / "face_recognition_sface_2021dec.onnx"
+
+HOME = Path.home()
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "face-lock" / "config.json"
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share") / "face-lock"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state") / "face-lock"
+OWNER_PATH = DATA_DIR / "owner.npz"
+STATUS_PATH = STATE_DIR / "status.json"
+PAUSE_PATH = STATE_DIR / "pause_until"
+
+WARMUP_FRAMES = 6  # the camera's auto exposure needs a moment after opening
+TOO_DARK = 20  # mean brightness below this: lid closed or camera covered
+
+log = logging.getLogger("face-lock")
+
+
+def setup_logging(to_stderr: bool) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handler = logging.handlers.RotatingFileHandler(STATE_DIR / "face-lock.log", maxBytes=512_000, backupCount=2)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    if to_stderr:
+        log.addHandler(logging.StreamHandler(sys.stderr))
+    log.setLevel(logging.INFO)
+
+
+def private_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def parse_duration(text: str) -> int:
+    raw = text.strip().lower().replace(" ", "")
+    if raw.isdigit():
+        return int(raw) * 60
+    if not re.fullmatch(r"(\d+[dhms])+", raw):
+        raise ValueError(f"cannot read duration {text!r}; try 30m, 2h or 1h30m")
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    seconds = sum(int(n) * units[u] for n, u in re.findall(r"(\d+)([dhms])", raw))
+    if seconds <= 0:
+        raise ValueError("duration must be longer than zero")
+    return seconds
+
+
+# ---------------------------------------------------------------------------
+# Faces
+# ---------------------------------------------------------------------------
+
+
+class FaceEngine:
+    def __init__(self, config: Config):
+        for model in (DETECTOR_MODEL, RECOGNIZER_MODEL):
+            if not model.exists():
+                raise SystemExit(f"Model file missing: {model}. Run install.sh again.")
+        self.config = config
+        self.detector = cv2.FaceDetectorYN.create(str(DETECTOR_MODEL), "", (640, 480), config.detect_score, 0.3, 20)
+        self.recognizer = cv2.FaceRecognizerSF.create(str(RECOGNIZER_MODEL), "")
+
+    def faces(self, frame) -> list[tuple[np.ndarray, np.ndarray]]:
+        """(detection row, unit-length embedding) for each face close enough to be at the laptop."""
+        h, w = frame.shape[:2]
+        self.detector.setInputSize((w, h))
+        _, detections = self.detector.detect(frame)
+        if detections is None:
+            return []
+        result = []
+        for row in detections:
+            if row[-1] < self.config.detect_score or row[2] < self.config.min_face_ratio * w:
+                continue
+            emb = self.recognizer.feature(self.recognizer.alignCrop(frame, row)).flatten().astype(np.float32)
+            norm = float(np.linalg.norm(emb))
+            if norm > 0:
+                result.append((row, emb / norm))
+        return result
+
+
+def load_owner() -> np.ndarray | None:
+    try:
+        with np.load(OWNER_PATH) as data:
+            emb = data["embeddings"].astype(np.float32)
+    except (OSError, KeyError, ValueError):
+        return None
+    return emb if emb.ndim == 2 and len(emb) else None
+
+
+def best_similarity(embedding: np.ndarray, owner: np.ndarray) -> float:
+    return float(np.max(owner @ embedding))
+
+
+# ---------------------------------------------------------------------------
+# Camera
+# ---------------------------------------------------------------------------
+
+
+def device_path(index: int) -> str:
+    return f"/dev/video{index}"
+
+
+def camera_users(index: int) -> list[str]:
+    """Names of other processes that have the camera open, such as a browser in a video call."""
+    target = os.path.realpath(device_path(index))
+    users = []
+    me = os.getpid()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
+        try:
+            for fd in os.scandir(f"/proc/{entry.name}/fd"):
+                if os.path.realpath(fd.path) == target:
+                    users.append(Path(f"/proc/{entry.name}/comm").read_text().strip())
+                    break
+        except OSError:
+            continue
+    return users
+
+
+def open_camera(index: int):
+    cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        return None
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    return cap
+
+
+def grab_frames(index: int, count: int) -> list | None:
+    """Open the camera, take a few frames, and let go of it. None if the camera is unavailable."""
+    cap = open_camera(index)
+    if cap is None:
+        return None
+    try:
+        frames = []
+        for _ in range(WARMUP_FRAMES):
+            if not cap.read()[0]:
+                return None
+        for _ in range(count):
+            ok, frame = cap.read()
+            if not ok:
+                return None
+            frames.append(frame)
+        return frames
+    finally:
+        cap.release()
+
+
+# ---------------------------------------------------------------------------
+# Desktop
+# ---------------------------------------------------------------------------
+
+
+def gdbus(*args: str, timeout: float = 5) -> str | None:
+    try:
+        done = subprocess.run(["gdbus", "call", "--session", *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def screen_locked() -> bool:
+    out = gdbus("--dest", "org.gnome.ScreenSaver", "--object-path", "/org/gnome/ScreenSaver",
+                "--method", "org.gnome.ScreenSaver.GetActive")
+    return out == "(true,)"
+
+
+def lock_screen() -> bool:
+    if gdbus("--dest", "org.gnome.ScreenSaver", "--object-path", "/org/gnome/ScreenSaver",
+             "--method", "org.gnome.ScreenSaver.Lock") is not None:
+        return True
+    for cmd in (["loginctl", "lock-session"], ["xdg-screensaver", "lock"]):
+        try:
+            if subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+def lid_closed() -> bool:
+    for state in Path("/proc/acpi/button/lid").glob("*/state"):
+        try:
+            if "closed" in state.read_text():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def paused_until() -> float:
+    try:
+        return float(PAUSE_PATH.read_text().strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def write_status(**fields) -> None:
+    fields["time"] = time.time()
+    private_write(STATUS_PATH, (json.dumps(fields) + "\n").encode())
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+ENROLL_PROMPTS = [
+    (0, "Look straight at the screen."),
+    (6, "Now turn your head slightly left and right."),
+    (12, "Tilt your head slightly up and down."),
+    (18, "Back to normal, the way you usually sit."),
+]
+
+
+def cmd_enroll(add: bool) -> int:
+    config = Config.load(CONFIG_PATH)
+    engine = FaceEngine(config)
+    existing = load_owner() if add else None
+    if add and existing is None:
+        print("No enrolled face yet, so this is a fresh enrollment.")
+    cap = open_camera(config.camera_index)
+    if cap is None:
+        users = camera_users(config.camera_index)
+        print("Cannot open the camera" + (f"; it is in use by {', '.join(users)}." if users else "."))
+        return 1
+    print("Enrolling your face. Sit alone in front of the laptop, in your usual position.")
+    print("It takes about 25 seconds. Nothing is recorded except a numeric fingerprint of your face.\n")
+    collected: list[np.ndarray] = []
+    warned_many = warned_none = False
+    start = time.monotonic()
+    prompts = list(ENROLL_PROMPTS)
+    last_take = 0.0
+    try:
+        for _ in range(WARMUP_FRAMES):
+            cap.read()
+        while time.monotonic() - start < 25 and len(collected) < 40:
+            elapsed = time.monotonic() - start
+            while prompts and elapsed >= prompts[0][0]:
+                print("  " + prompts.pop(0)[1])
+            ok, frame = cap.read()
+            if not ok:
+                print("The camera stopped sending frames.")
+                return 1
+            faces = engine.faces(frame)
+            if len(faces) > 1:
+                if not warned_many:
+                    print("  More than one face is visible. Enroll alone.")
+                    warned_many = True
+                continue
+            if not faces:
+                if not warned_none and elapsed > 4:
+                    print("  No face seen yet. Face the camera, closer, with light on your face.")
+                    warned_none = True
+                continue
+            if time.monotonic() - last_take >= 0.5:
+                collected.append(faces[0][1])
+                last_take = time.monotonic()
+    finally:
+        cap.release()
+    if len(collected) < 10:
+        print(f"\nOnly {len(collected)} usable views of your face. Try again with better light.")
+        return 1
+    new = np.stack(collected)
+    sims = new @ new.T
+    consistency = float(sims[np.triu_indices(len(new), 1)].mean())
+    all_emb = np.concatenate([existing, new]) if existing is not None else new
+
+    buf = io.BytesIO()
+    np.savez(buf, embeddings=all_emb, enrolled_at=np.array(time.time()))
+    private_write(OWNER_PATH, buf.getvalue())
+    print(f"\nSaved {len(new)} views ({len(all_emb)} in total). Self-match {consistency:.2f}, "
+          f"threshold {config.match_threshold:.2f}.")
+    if consistency < config.match_threshold + 0.1:
+        print("The views vary a lot. Run 'face-lock enroll --add' again in better light.")
+    print("Check it with: face-lock test")
+    return 0
+
+
+def cmd_test(seconds: float) -> int:
+    config = Config.load(CONFIG_PATH)
+    engine = FaceEngine(config)
+    owner = load_owner()
+    if owner is None:
+        print("Note: no face enrolled yet, so every face counts as someone else.")
+    cap = open_camera(config.camera_index)
+    if cap is None:
+        print("Cannot open the camera.")
+        return 1
+    print(f"Watching for {seconds:.0f} s. Threshold {config.match_threshold:.2f}. Ctrl+C to stop.")
+    end = time.monotonic() + seconds
+    try:
+        for _ in range(WARMUP_FRAMES):
+            cap.read()
+        while time.monotonic() < end:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            faces = engine.faces(frame)
+            sims = [best_similarity(e, owner) if owner is not None else 0.0 for _, e in faces]
+            label = classify_frame(sims, config.match_threshold)
+            detail = ", ".join(f"{s:.2f}" for s in sims) or "-"
+            print(f"{time.strftime('%H:%M:%S')}  {label:<8}  faces {len(faces)}  match {detail}", flush=True)
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cap.release()
+    return 0
+
+
+def cmd_run(dry_run: bool = False) -> int:
+    setup_logging(to_stderr=dry_run)
+    config = Config.load(CONFIG_PATH)
+    owner = load_owner()
+    if owner is None:
+        log.error("no enrolled face; run 'face-lock enroll' first")
+        print("No enrolled face. Run 'face-lock enroll' first.", file=sys.stderr)
+        return 2
+    engine = FaceEngine(config)
+    guard = Guard(config, time.monotonic())
+    was_locked = False
+    log.info("watching (threshold %.2f, %d enrolled views)", config.match_threshold, len(owner))
+
+    def idle(state: str, wait: float, **extra) -> None:
+        write_status(state=state, **extra)
+        time.sleep(wait)
+
+    while True:
+        now = time.monotonic()
+        if paused_until() > time.time():
+            guard.reset(now)
+            idle("paused", 5, until=paused_until())
+            continue
+        if screen_locked():
+            if not was_locked:
+                log.info("screen locked; camera off until unlock")
+            was_locked = True
+            idle("screen locked", 2)
+            continue
+        if was_locked:
+            # You just unlocked, so you are here: start from a clean slate.
+            log.info("screen unlocked; watching again")
+            was_locked = False
+            guard.reset(time.monotonic())
+        if lid_closed():
+            guard.reset(now)
+            idle("lid closed", 5)
+            continue
+        users = camera_users(config.camera_index)
+        if users:
+            # Another app (a video call) has the camera. Do not fight it, and assume you are in the call.
+            guard.reset(now)
+            idle("camera in use", 5, by=sorted(set(users)))
+            continue
+
+        frames = grab_frames(config.camera_index, config.frames_per_check)
+        if frames is None:
+            idle("camera unavailable", config.interval_seconds)
+            continue
+        labels, best = [], []
+        intruder_frame = None
+        for frame in frames:
+            if frame.mean() < TOO_DARK:
+                labels.append(EMPTY)
+                continue
+            faces = engine.faces(frame)
+            sims = [best_similarity(e, owner) for _, e in faces]
+            label = classify_frame(sims, config.match_threshold)
+            labels.append(label)
+            best.extend(sims)
+            if label == STRANGER:
+                intruder_frame = frame
+        verdict = classify_check(labels)
+        if guard.observe(verdict, time.monotonic()):
+            reason = guard.reason
+            if dry_run:
+                log.warning("would lock now: %s (dry run)", reason)
+                guard.reset(time.monotonic())
+                idle("watching (dry run)", config.interval_seconds, would_have_locked=reason)
+                continue
+            if lock_screen():
+                log.warning("locked: %s (best match %s)", reason, f"{max(best):.2f}" if best else "-")
+            else:
+                log.error("wanted to lock (%s) but no lock method worked", reason)
+            if config.save_intruder_photo and intruder_frame is not None:
+                path = STATE_DIR / "intruders" / time.strftime("%Y%m%d-%H%M%S.jpg")
+                ok, jpg = cv2.imencode(".jpg", intruder_frame)
+                if ok:
+                    private_write(path, jpg.tobytes())
+                    log.info("saved photo %s", path)
+            was_locked = True
+            guard.reset(time.monotonic())
+            idle("locked", 2, reason=reason)
+            continue
+        if dry_run:
+            log.info("saw %s, best match %s, stranger streak %d", verdict,
+                     f"{max(best):.2f}" if best else "-", guard.stranger_streak)
+        idle("watching", config.interval_seconds, saw=verdict,
+             best_match=round(max(best), 2) if best else None, stranger_streak=guard.stranger_streak)
+
+
+def cmd_status() -> int:
+    try:
+        status = json.loads(STATUS_PATH.read_text())
+    except (OSError, ValueError):
+        print("No status yet. Is the watcher running? systemctl --user status face-lock")
+        return 1
+    age = time.time() - status.pop("time", 0)
+    if age > 60:
+        print(f"The watcher has not reported for {age / 60:.0f} min. Check: systemctl --user status face-lock")
+        return 1
+    state = status.pop("state", "?")
+    if state == "paused":
+        print(f"Paused until {time.strftime('%H:%M', time.localtime(status['until']))}.")
+        return 0
+    extra = ", ".join(f"{k}: {v}" for k, v in status.items() if v is not None)
+    print(f"{state} ({extra})" if extra else state)
+    return 0
+
+
+def cmd_pause(seconds: int) -> int:
+    until = time.time() + seconds
+    private_write(PAUSE_PATH, f"{until}\n".encode())
+    print(f"Paused until {time.strftime('%H:%M', time.localtime(until))}. 'face-lock resume' turns it back on.")
+    return 0
+
+
+def cmd_resume() -> int:
+    PAUSE_PATH.unlink(missing_ok=True)
+    print("Watching again.")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    command, rest = argv[0], argv[1:]
+    try:
+        if command == "enroll" and rest in ([], ["--add"]):
+            return cmd_enroll(add=bool(rest))
+        if command == "test" and len(rest) <= 1:
+            return cmd_test(float(rest[0]) if rest else 20)
+        if command == "run" and rest in ([], ["--dry-run"]):
+            return cmd_run(dry_run=bool(rest))
+        if command == "status" and not rest:
+            return cmd_status()
+        if command == "pause" and len(rest) <= 1:
+            return cmd_pause(parse_duration(rest[0]) if rest else 3600)
+        if command == "resume" and not rest:
+            return cmd_resume()
+    except ValueError as err:
+        print(f"face-lock {command}: {err}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

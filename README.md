@@ -1,0 +1,92 @@
+# face-lock
+
+Locks your Linux laptop when the webcam sees someone else in front of it and not you.
+If you are there too, it does not lock.
+It is for the moment you walk away and forget to lock the screen.
+
+Everything runs on the laptop.
+No camera image leaves it, and no image is stored unless you turn that on.
+
+## How it decides
+
+Every 3 seconds it opens the camera, looks at 4 frames, and lets go of the camera again.
+Each face close enough to be at the laptop is compared with your enrolled face.
+
+- **You are seen** (alone or with others): nothing happens.
+- **Only someone else is seen**, in 2 checks in a row, and you have not been seen for 15 seconds: the screen locks.
+- **Nobody is seen**: nothing happens, and GNOME's own idle lock still applies.
+
+The 15 second grace covers you turning away to talk to someone next to you.
+Faces far in the background are ignored, so people walking past do not count.
+
+It stays out of the way:
+
+- When another app is using the camera, such as a video call, it stops checking until the call ends.
+- While the screen is locked or the lid is closed, the camera stays off.
+- After you unlock, it starts fresh, because you are clearly back.
+
+## Install
+
+Needs Python 3 and a webcam.
+On Ubuntu with GNOME:
+
+```bash
+./install.sh
+face-lock enroll                          # sit alone in front of the laptop, about 25 s
+face-lock test                            # check that it says "owner" for you
+systemctl --user enable --now face-lock   # start watching, and at every login
+```
+
+`install.sh` puts the app in `~/.local/share/face-lock/app` with its own Python environment and the two OpenCV models, checked by SHA-256.
+Enroll again with `face-lock enroll --add` in other light, or with and without glasses, to make recognition steadier.
+
+## Everyday use
+
+```bash
+face-lock status        # what it saw last
+face-lock pause 1h      # stop watching for a while, such as during a demo to colleagues
+face-lock resume
+face-lock run --dry-run # watch in the terminal and log "would lock" without locking
+```
+
+Locks are logged in `~/.local/state/face-lock/face-lock.log`.
+
+## Settings
+
+Write any of these to `~/.config/face-lock/config.json`, then `systemctl --user restart face-lock`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `match_threshold` | 0.38 | How close a face must be to yours. Higher is stricter. |
+| `owner_grace_seconds` | 15 | How long since you were seen before a stranger can trigger a lock. |
+| `stranger_checks_to_lock` | 2 | Checks in a row that must see only someone else. |
+| `interval_seconds` | 3 | Time between checks. |
+| `min_face_ratio` | 0.08 | Faces narrower than this share of the frame are ignored as background. |
+| `lock_when_empty_minutes` | 0 | Lock when nobody is seen for this long. 0 leaves it to GNOME. |
+| `save_intruder_photo` | false | Save a photo of whoever triggered a lock, in `~/.local/state/face-lock/intruders`. Check your workplace's rules first. |
+
+Run `face-lock test` to see the match score for you and for others, and set `match_threshold` between them.
+
+## Limits
+
+- It is a convenience, not a security boundary.
+  Someone could fool it with a photo of you, cover the camera, or act within the grace period.
+  Keep a short GNOME idle lock and lock the screen yourself (Super+L) when you can.
+- The camera light flickers on for about a second every few seconds while it watches.
+- If a video call app tries to open the camera during that one second, the app can fail to get it.
+  Try again, or `face-lock pause` before a call.
+- Poor light makes recognition weaker.
+  If it ever locks you out by mistake, raise `owner_grace_seconds` or enroll again with `--add`.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## Uninstall
+
+```bash
+./uninstall.sh           # keeps your enrolled face, settings and logs
+./uninstall.sh --purge   # deletes them too
+```
