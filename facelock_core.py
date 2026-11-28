@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime, timedelta
 from pathlib import Path
 
 OWNER = "owner"
@@ -38,6 +40,9 @@ class Config:
     # Delete intruder photos older than this many days. 0 keeps them forever.
     intruder_photo_keep_days: float = 30.0
     camera_index: int = 0
+    # When to watch, like "mon-fri 09:00-18:00" or "weekdays 09:00-13:00; weekdays 14:00-18:00".
+    # Empty means always. Outside these hours the camera stays off.
+    schedule: str = ""
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -54,6 +59,9 @@ class Config:
             value, current = data[f.name], getattr(cfg, f.name)
             if isinstance(current, bool):
                 if isinstance(value, bool):
+                    setattr(cfg, f.name, value)
+            elif isinstance(current, str):
+                if isinstance(value, str):
                     setattr(cfg, f.name, value)
             elif isinstance(current, (int, float)) and isinstance(value, (int, float)) and not isinstance(value, bool):
                 setattr(cfg, f.name, type(current)(value))
@@ -74,6 +82,101 @@ class Config:
         tmp.write_text(json.dumps(asdict(self), indent=2) + "\n")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# Schedule
+# ---------------------------------------------------------------------------
+
+DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+DAY_ALIASES = {"daily": "mon-sun", "everyday": "mon-sun", "weekdays": "mon-fri", "weekends": "sat-sun"}
+
+
+@dataclass(frozen=True)
+class ScheduleRule:
+    days: frozenset  # weekday numbers, Monday is 0; the day the window starts on
+    start: int  # minutes after midnight
+    end: int  # minutes after midnight; at or before start means the window runs past midnight
+
+
+def _parse_days(text: str) -> frozenset:
+    text = DAY_ALIASES.get(text, text)
+    days: set[int] = set()
+    for part in text.split(","):
+        if "-" in part:
+            first, last = part.split("-", 1)
+            if first not in DAY_NAMES or last not in DAY_NAMES:
+                raise ValueError(f"unknown day in {part!r}; use mon, tue, wed, thu, fri, sat, sun")
+            i, j = DAY_NAMES.index(first), DAY_NAMES.index(last)
+            while True:
+                days.add(i)
+                if i == j:
+                    break
+                i = (i + 1) % 7
+        elif part in DAY_NAMES:
+            days.add(DAY_NAMES.index(part))
+        else:
+            raise ValueError(f"unknown day {part!r}; use mon, tue, wed, thu, fri, sat, sun, weekdays or daily")
+    return frozenset(days)
+
+
+def _parse_time(text: str) -> int:
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if not m or int(m.group(1)) > 24 or int(m.group(2)) > 59 or (int(m.group(1)) == 24 and m.group(2) != "00"):
+        raise ValueError(f"cannot read time {text!r}; use 24-hour HH:MM, like 09:00 or 18:30")
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def parse_schedule(text: str) -> list[ScheduleRule]:
+    """Parse "mon-fri 09:00-18:00; sat 10:00-14:00". An empty string means always on."""
+    rules = []
+    for chunk in text.lower().split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = chunk.split()
+        if len(parts) == 1:
+            days, span = frozenset(range(7)), parts[0]
+        elif len(parts) == 2:
+            days, span = _parse_days(parts[0]), parts[1]
+        else:
+            raise ValueError(f"cannot read {chunk!r}; use DAYS HH:MM-HH:MM, like mon-fri 09:00-18:00")
+        if span.count("-") != 1:
+            raise ValueError(f"cannot read time range {span!r}; use HH:MM-HH:MM")
+        start, end = (_parse_time(t) for t in span.split("-"))
+        rules.append(ScheduleRule(days, start, end % 1440))
+    return rules
+
+
+def in_schedule(rules: list[ScheduleRule], when: datetime) -> bool:
+    if not rules:
+        return True
+    minute = when.hour * 60 + when.minute
+    today = when.weekday()
+    yesterday = (today - 1) % 7
+    for rule in rules:
+        if rule.start < rule.end:
+            if today in rule.days and rule.start <= minute < rule.end:
+                return True
+        else:  # runs past midnight, or all day when start equals end
+            if today in rule.days and minute >= rule.start:
+                return True
+            if yesterday in rule.days and minute < rule.end:
+                return True
+    return False
+
+
+def next_schedule_change(rules: list[ScheduleRule], when: datetime) -> datetime | None:
+    """The next minute at which watching switches on or off, within a week. None if it never changes."""
+    if not rules:
+        return None
+    now_on = in_schedule(rules, when)
+    t = when.replace(second=0, microsecond=0)
+    for _ in range(7 * 24 * 60):
+        t += timedelta(minutes=1)
+        if in_schedule(rules, t) != now_on:
+            return t
+    return None
 
 
 def classify_frame(similarities: list[float], threshold: float) -> str:

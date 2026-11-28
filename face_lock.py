@@ -8,6 +8,9 @@ Commands:
     face-lock status           what the watcher last saw
     face-lock intruders [--open]  list (or open) photos of people who triggered a lock
     face-lock pause [DURATION] stop watching for a while (default 1h), e.g. 30m, 2h
+    face-lock interval [SECONDS]  show or set the time between checks, 1 to 60 s
+    face-lock schedule [RULES | off]  show or set when to watch, e.g.
+                               "mon-fri 09:00-18:00" or "weekdays 09:00-13:00; weekdays 14:00-18:00"
     face-lock resume           start watching again
 
 Your own face is stored only as a numeric fingerprint, in ~/.local/share/face-lock/owner.npz.
@@ -33,7 +36,20 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from facelock_core import EMPTY, OWNER, STRANGER, Config, Guard, classify_check, classify_frame  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+from facelock_core import (  # noqa: E402
+    EMPTY,
+    OWNER,
+    STRANGER,
+    Config,
+    Guard,
+    classify_check,
+    classify_frame,
+    in_schedule,
+    next_schedule_change,
+    parse_schedule,
+)
 
 HERE = Path(__file__).resolve().parent
 MODELS = HERE / "models"
@@ -422,7 +438,15 @@ def cmd_run(dry_run: bool = False) -> int:
     pending_photos: list[Path] = []  # shown to you once you unlock
     if config.save_intruder_photo:
         prune_intruder_photos(config.intruder_photo_keep_days)
-    log.info("watching (threshold %.2f, %d enrolled views)", config.match_threshold, len(owner))
+    try:
+        rules = parse_schedule(config.schedule)
+    except ValueError as err:
+        # A broken schedule must not switch protection off, so watch all the time instead.
+        log.error("ignoring schedule %r: %s; watching all the time", config.schedule, err)
+        rules = []
+    log.info("watching (threshold %.2f, every %.0f s, %d enrolled views, schedule: %s)", config.match_threshold,
+             config.interval_seconds, len(owner), config.schedule or "always")
+    in_hours = True
 
     def idle(state: str, wait: float, **extra) -> None:
         write_status(state=state, **extra)
@@ -434,6 +458,16 @@ def cmd_run(dry_run: bool = False) -> int:
             guard.reset(now)
             idle("paused", 5, until=paused_until())
             continue
+        if rules:
+            on = in_schedule(rules, datetime.now())
+            if on != in_hours:
+                log.info("schedule: %s", "watching" if on else "outside watching hours, camera off")
+                in_hours = on
+            if not on:
+                guard.reset(now)
+                change = next_schedule_change(rules, datetime.now())
+                idle("outside schedule", 20, until=change.timestamp() if change else None)
+                continue
         if screen_locked():
             if not was_locked:
                 log.info("screen locked; camera off until unlock")
@@ -526,6 +560,11 @@ def cmd_status() -> int:
     if state == "paused":
         print(f"Paused until {time.strftime('%H:%M', time.localtime(status['until']))}.")
         return 0
+    if state == "outside schedule":
+        until = status.get("until")
+        print("Outside the schedule, camera off" +
+              (f" until {time.strftime('%a %H:%M', time.localtime(until))}." if until else "."))
+        return 0
     extra = ", ".join(f"{k}: {v}" for k, v in status.items() if v is not None)
     print(f"{state} ({extra})" if extra else state)
     return 0
@@ -548,6 +587,71 @@ def cmd_intruders(open_folder: bool) -> int:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         print("Open them with: face-lock intruders --open")
+    return 0
+
+
+def set_config_value(key: str, value) -> None:
+    """Change one key in the config file and leave the others as you wrote them."""
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data[key] = value
+    private_write(CONFIG_PATH, (json.dumps(data, indent=2) + "\n").encode())
+
+
+def apply_to_watcher() -> None:
+    done = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "face-lock"])
+    if done.returncode == 0:
+        subprocess.run(["systemctl", "--user", "restart", "face-lock"], check=False)
+        print("The watcher restarted with the new setting.")
+    else:
+        print("Saved. It applies when the watcher next starts.")
+
+
+def cmd_interval(value: str | None) -> int:
+    if value is None:
+        print(f"Checks every {Config.load(CONFIG_PATH).interval_seconds:g} s.")
+        return 0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*s?", value.strip().lower())
+    if not m or not 1 <= float(m.group(1)) <= 60:
+        raise ValueError("give a number of seconds from 1 to 60, like 3 or 10s")
+    seconds = float(m.group(1))
+    set_config_value("interval_seconds", seconds)
+    print(f"Checks every {seconds:g} s now. A stranger is locked out after roughly "
+          f"{max(Config.load(CONFIG_PATH).owner_grace_seconds, 2 * seconds) + seconds:.0f} s.")
+    apply_to_watcher()
+    return 0
+
+
+def describe_schedule(text: str) -> str:
+    if not text:
+        return "No schedule: watching all the time."
+    rules = parse_schedule(text)
+    now_on = in_schedule(rules, datetime.now())
+    change = next_schedule_change(rules, datetime.now())
+    line = f"Schedule: {text}\nRight now: {'watching' if now_on else 'camera off'}"
+    if change:
+        line += f", {'stops' if now_on else 'starts'} {change.strftime('%a %H:%M')}"
+    return line + "."
+
+
+def cmd_schedule(args: list[str]) -> int:
+    if not args:
+        try:
+            print(describe_schedule(Config.load(CONFIG_PATH).schedule))
+        except ValueError as err:
+            print(f"The saved schedule is broken ({err}), so it watches all the time.")
+        return 0
+    text = " ".join(args).strip()
+    if text.lower() in ("off", "none", "always", "clear"):
+        text = ""
+    parse_schedule(text)  # raises ValueError with a readable message
+    set_config_value("schedule", text)
+    print(describe_schedule(text))
+    apply_to_watcher()
     return 0
 
 
@@ -578,6 +682,10 @@ def main(argv: list[str]) -> int:
             return cmd_run(dry_run=bool(rest))
         if command == "status" and not rest:
             return cmd_status()
+        if command == "interval" and len(rest) <= 1:
+            return cmd_interval(rest[0] if rest else None)
+        if command == "schedule":
+            return cmd_schedule(rest)
         if command == "intruders" and rest in ([], ["--open"]):
             return cmd_intruders(open_folder=bool(rest))
         if command == "pause" and len(rest) <= 1:

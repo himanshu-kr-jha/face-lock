@@ -48,8 +48,28 @@ face-lock status        # what it saw last
 face-lock intruders     # photos of people who triggered a lock (--open to view them)
 face-lock pause 1h      # stop watching for a while, such as during a demo to colleagues
 face-lock resume
+face-lock interval 10   # check every 10 s instead of 3 (1 to 60)
+face-lock schedule mon-fri 09:00-18:00   # only watch during these hours
+face-lock schedule off  # watch all the time again
 face-lock run --dry-run # watch in the terminal and log "would lock" without locking
 ```
+
+## Schedule
+
+Outside the scheduled hours the camera stays off completely.
+A schedule is one or more windows separated by `;`, each with optional days and a 24-hour time range:
+
+```bash
+face-lock schedule mon-fri 09:00-18:00
+face-lock schedule "weekdays 09:00-13:00; weekdays 14:00-18:00"
+face-lock schedule "mon,wed,fri 10:00-17:00; sat 10:00-14:00"
+face-lock schedule fri 22:00-02:00       # runs past midnight into Saturday
+face-lock schedule                       # show the schedule and when it next changes
+```
+
+Days are `mon` to `sun`, ranges like `mon-fri`, lists like `mon,wed`, or `daily`, `weekdays` and `weekends`.
+Without days, the window applies every day.
+If the saved schedule cannot be read, it watches all the time rather than not at all.
 
 Locks are logged in `~/.local/state/face-lock/face-lock.log`.
 
@@ -62,9 +82,10 @@ Write any of these to `~/.config/face-lock/config.json`, then `systemctl --user 
 | `match_threshold` | 0.38 | How close a face must be to yours. Higher is stricter. |
 | `owner_grace_seconds` | 15 | How long since you were seen before a stranger can trigger a lock. |
 | `stranger_checks_to_lock` | 2 | Checks in a row that must see only someone else. |
-| `interval_seconds` | 3 | Time between checks. |
+| `interval_seconds` | 3 | Time between checks. Also `face-lock interval`. |
 | `min_face_ratio` | 0.08 | Faces narrower than this share of the frame are ignored as background. |
 | `lock_when_empty_minutes` | 0 | Lock when nobody is seen for this long. 0 leaves it to GNOME. |
+| `schedule` | "" | When to watch. Empty is always. Also `face-lock schedule`. |
 | `save_intruder_photo` | false | Save a photo of whoever triggered a lock. See below. |
 | `intruder_photo_keep_days` | 30 | Delete intruder photos older than this. 0 keeps them forever. |
 
