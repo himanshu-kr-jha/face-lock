@@ -6,11 +6,13 @@ Commands:
     face-lock run [--dry-run]  the watcher (normally run by the systemd user service);
                                --dry-run logs what it would do and never locks
     face-lock status           what the watcher last saw
+    face-lock intruders [--open]  list (or open) photos of people who triggered a lock
     face-lock pause [DURATION] stop watching for a while (default 1h), e.g. 30m, 2h
     face-lock resume           start watching again
 
-No camera images are kept. Only a numeric fingerprint of your face is stored, in
-~/.local/share/face-lock/owner.npz, unless you turn on save_intruder_photo.
+Your own face is stored only as a numeric fingerprint, in ~/.local/share/face-lock/owner.npz.
+The only images ever saved are photos of whoever triggers a lock, and only with
+save_intruder_photo on. They go to ~/.local/state/face-lock/intruders.
 """
 
 from __future__ import annotations
@@ -243,6 +245,60 @@ def write_status(**fields) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Intruder photos
+# ---------------------------------------------------------------------------
+
+INTRUDER_DIR = STATE_DIR / "intruders"
+
+
+def save_intruder_photo(frame, faces, seen_at: float, dry_run: bool = False) -> Path | None:
+    """Save the frame with a box around each unknown face and the time it was taken."""
+    image = frame.copy()
+    h, w = image.shape[:2]
+    for row in faces:
+        x, y, fw, fh = (int(v) for v in row[:4])
+        cv2.rectangle(image, (x, y), (x + fw, y + fh), (40, 40, 230), 2, cv2.LINE_AA)
+    label = time.strftime("%a %d %b %Y  %H:%M:%S", time.localtime(seen_at)) + ("  (dry run)" if dry_run else "")
+    font, scale, thick = cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1
+    (tw, th), base = cv2.getTextSize(label, font, scale, thick)
+    cv2.rectangle(image, (0, h - th - base - 14), (tw + 20, h), (20, 20, 20), -1)
+    cv2.putText(image, label, (10, h - base - 7), font, scale, (240, 240, 240), thick, cv2.LINE_AA)
+    ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok:
+        log.error("could not encode intruder photo")
+        return None
+    name = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(seen_at)) + ("_dry-run" if dry_run else "") + ".jpg"
+    path = INTRUDER_DIR / name
+    private_write(path, jpg.tobytes())
+    log.info("saved photo %s", path)
+    return path
+
+
+def prune_intruder_photos(keep_days: float) -> None:
+    if keep_days <= 0 or not INTRUDER_DIR.is_dir():
+        return
+    cutoff = time.time() - keep_days * 86400
+    for photo in INTRUDER_DIR.glob("*.jpg"):
+        try:
+            if photo.stat().st_mtime < cutoff:
+                photo.unlink()
+        except OSError:
+            pass
+
+
+def notify_intruder(photos: list[Path]) -> None:
+    latest = photos[-1]
+    when = time.strftime("%H:%M", time.localtime(latest.stat().st_mtime))
+    many = f" ({len(photos)} times)" if len(photos) > 1 else ""
+    body = f"Your laptop locked at {when}{many} because someone else was at it.\nRun 'face-lock intruders' to see the photos."
+    try:
+        subprocess.Popen(["notify-send", "--app-name", "face-lock", "--urgency", "critical", "--icon", str(latest),
+                          "Someone was at your laptop", body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 
@@ -362,6 +418,10 @@ def cmd_run(dry_run: bool = False) -> int:
     engine = FaceEngine(config)
     guard = Guard(config, time.monotonic())
     was_locked = False
+    shot, shot_quality = None, 0.0  # clearest stranger frame seen in the current run of stranger checks
+    pending_photos: list[Path] = []  # shown to you once you unlock
+    if config.save_intruder_photo:
+        prune_intruder_photos(config.intruder_photo_keep_days)
     log.info("watching (threshold %.2f, %d enrolled views)", config.match_threshold, len(owner))
 
     def idle(state: str, wait: float, **extra) -> None:
@@ -385,6 +445,9 @@ def cmd_run(dry_run: bool = False) -> int:
             log.info("screen unlocked; watching again")
             was_locked = False
             guard.reset(time.monotonic())
+            if pending_photos:
+                notify_intruder(pending_photos)
+                pending_photos.clear()
         if lid_closed():
             guard.reset(now)
             idle("lid closed", 5)
@@ -401,7 +464,6 @@ def cmd_run(dry_run: bool = False) -> int:
             idle("camera unavailable", config.interval_seconds)
             continue
         labels, best = [], []
-        intruder_frame = None
         for frame in frames:
             if frame.mean() < TOO_DARK:
                 labels.append(EMPTY)
@@ -412,12 +474,24 @@ def cmd_run(dry_run: bool = False) -> int:
             labels.append(label)
             best.extend(sims)
             if label == STRANGER:
-                intruder_frame = frame
+                strangers = [row for (row, _), sim in zip(faces, sims) if sim < config.match_threshold]
+                quality = max(float(r[-1]) * float(r[2]) for r in strangers)
+                if quality > shot_quality:
+                    shot, shot_quality = (frame, strangers, time.time()), quality
         verdict = classify_check(labels)
+        if verdict != STRANGER:
+            shot, shot_quality = None, 0.0
         if guard.observe(verdict, time.monotonic()):
             reason = guard.reason
+            photo = None
+            if config.save_intruder_photo and shot is not None:
+                photo = save_intruder_photo(*shot, dry_run=dry_run)
+                prune_intruder_photos(config.intruder_photo_keep_days)
+            shot, shot_quality = None, 0.0
             if dry_run:
-                log.warning("would lock now: %s (dry run)", reason)
+                log.warning("would lock now: %s (dry run)%s", reason, f", photo {photo}" if photo else "")
+                if photo:
+                    notify_intruder([photo])
                 guard.reset(time.monotonic())
                 idle("watching (dry run)", config.interval_seconds, would_have_locked=reason)
                 continue
@@ -425,12 +499,8 @@ def cmd_run(dry_run: bool = False) -> int:
                 log.warning("locked: %s (best match %s)", reason, f"{max(best):.2f}" if best else "-")
             else:
                 log.error("wanted to lock (%s) but no lock method worked", reason)
-            if config.save_intruder_photo and intruder_frame is not None:
-                path = STATE_DIR / "intruders" / time.strftime("%Y%m%d-%H%M%S.jpg")
-                ok, jpg = cv2.imencode(".jpg", intruder_frame)
-                if ok:
-                    private_write(path, jpg.tobytes())
-                    log.info("saved photo %s", path)
+            if photo:
+                pending_photos.append(photo)
             was_locked = True
             guard.reset(time.monotonic())
             idle("locked", 2, reason=reason)
@@ -461,6 +531,26 @@ def cmd_status() -> int:
     return 0
 
 
+def cmd_intruders(open_folder: bool) -> int:
+    photos = sorted(INTRUDER_DIR.glob("*.jpg"), reverse=True) if INTRUDER_DIR.is_dir() else []
+    if not Config.load(CONFIG_PATH).save_intruder_photo:
+        print(f"Photos are off. Turn them on with save_intruder_photo in {CONFIG_PATH}.")
+    if not photos:
+        print("No photos of anyone at your laptop.")
+        return 0
+    print(f"{len(photos)} photo(s) in {INTRUDER_DIR}, newest first:")
+    for photo in photos[:20]:
+        print(f"  {photo.name}")
+    if len(photos) > 20:
+        print(f"  ... and {len(photos) - 20} more")
+    if open_folder:
+        subprocess.Popen(["xdg-open", str(photos[0] if len(photos) == 1 else INTRUDER_DIR)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        print("Open them with: face-lock intruders --open")
+    return 0
+
+
 def cmd_pause(seconds: int) -> int:
     until = time.time() + seconds
     private_write(PAUSE_PATH, f"{until}\n".encode())
@@ -488,6 +578,8 @@ def main(argv: list[str]) -> int:
             return cmd_run(dry_run=bool(rest))
         if command == "status" and not rest:
             return cmd_status()
+        if command == "intruders" and rest in ([], ["--open"]):
+            return cmd_intruders(open_folder=bool(rest))
         if command == "pause" and len(rest) <= 1:
             return cmd_pause(parse_duration(rest[0]) if rest else 3600)
         if command == "resume" and not rest:

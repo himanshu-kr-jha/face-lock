@@ -35,6 +35,8 @@ class Config:
     lock_when_empty_minutes: float = 0.0
     # Save a photo of whoever triggered a lock, in ~/.local/state/face-lock/intruders. Off by default.
     save_intruder_photo: bool = False
+    # Delete intruder photos older than this many days. 0 keeps them forever.
+    intruder_photo_keep_days: float = 30.0
     camera_index: int = 0
 
     @classmethod
@@ -63,6 +65,7 @@ class Config:
         cfg.stranger_checks_to_lock = min(max(cfg.stranger_checks_to_lock, 1), 20)
         cfg.owner_grace_seconds = max(cfg.owner_grace_seconds, 0.0)
         cfg.lock_when_empty_minutes = max(cfg.lock_when_empty_minutes, 0.0)
+        cfg.intruder_photo_keep_days = max(cfg.intruder_photo_keep_days, 0.0)
         return cfg
 
     def save(self, path: Path) -> None:

@@ -4,8 +4,9 @@ Locks your Linux laptop when the webcam sees someone else in front of it and not
 If you are there too, it does not lock.
 It is for the moment you walk away and forget to lock the screen.
 
-Everything runs on the laptop.
-No camera image leaves it, and no image is stored unless you turn that on.
+Everything runs on the laptop, and no camera image leaves it.
+Your own face is stored only as a numeric fingerprint.
+With intruder photos on, it also keeps a photo of whoever triggered a lock.
 
 ## How it decides
 
@@ -44,6 +45,7 @@ Enroll again with `face-lock enroll --add` in other light, or with and without g
 
 ```bash
 face-lock status        # what it saw last
+face-lock intruders     # photos of people who triggered a lock (--open to view them)
 face-lock pause 1h      # stop watching for a while, such as during a demo to colleagues
 face-lock resume
 face-lock run --dry-run # watch in the terminal and log "would lock" without locking
@@ -63,9 +65,21 @@ Write any of these to `~/.config/face-lock/config.json`, then `systemctl --user 
 | `interval_seconds` | 3 | Time between checks. |
 | `min_face_ratio` | 0.08 | Faces narrower than this share of the frame are ignored as background. |
 | `lock_when_empty_minutes` | 0 | Lock when nobody is seen for this long. 0 leaves it to GNOME. |
-| `save_intruder_photo` | false | Save a photo of whoever triggered a lock, in `~/.local/state/face-lock/intruders`. Check your workplace's rules first. |
+| `save_intruder_photo` | false | Save a photo of whoever triggered a lock. See below. |
+| `intruder_photo_keep_days` | 30 | Delete intruder photos older than this. 0 keeps them forever. |
 
 Run `face-lock test` to see the match score for you and for others, and set `match_threshold` between them.
+
+## Intruder photos
+
+Turn them on with `{"save_intruder_photo": true}` in `~/.config/face-lock/config.json`.
+When it locks because someone else was at the laptop, it saves the clearest frame it saw of them, with a box around their face and the time it was taken.
+Photos go to `~/.local/state/face-lock/intruders`, readable only by you.
+When you unlock, a notification tells you someone was at your laptop.
+
+It only takes a photo when it locks.
+Colleagues next to you while you are there are never photographed.
+Photographing people at work may be regulated where you are, so check your workplace's rules.
 
 ## Limits
 
